@@ -122,10 +122,22 @@ class AudioCaptioner {
         try {
             const text = this.textInput.value.trim();
             
+            // Convert voice sample file to URL if it's a File object
+            let voiceSampleUrl;
+            if (this.voiceSample instanceof File) {
+                voiceSampleUrl = URL.createObjectURL(this.voiceSample);
+            } else if (typeof this.voiceSample === 'string') {
+                voiceSampleUrl = this.voiceSample;
+            } else if (this.voiceSample === this.currentAudioFile && this.audioPlayer.src) {
+                voiceSampleUrl = this.audioPlayer.src;
+            } else {
+                throw new Error('Invalid voice sample format');
+            }
+            
             // Generate speech using the voice sample
             const result = await websim.textToSpeech({
                 text: text,
-                voice_sample: this.voiceSample
+                voice_sample: voiceSampleUrl
             });
             
             // Set the generated audio as the current audio
@@ -173,8 +185,9 @@ class AudioCaptioner {
     useCaptionedVoice() {
         if (!this.currentAudioFile) return;
         
-        this.voiceSample = this.currentAudioFile;
-        this.voiceStatus.textContent = `Voice sample set from captioned audio: ${this.currentAudioFile.name}`;
+        // Use the current audio player source as the voice sample
+        this.voiceSample = this.audioPlayer.src;
+        this.voiceStatus.textContent = `Voice sample set from captioned audio: ${this.currentAudioFile.name || 'generated audio'}`;
         this.voiceStatus.classList.add('success');
         this.updateGenerateButton();
     }
