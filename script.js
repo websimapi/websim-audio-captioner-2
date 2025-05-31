@@ -51,6 +51,29 @@ class AudioCaptioner {
         this.audioPlayer.addEventListener('timeupdate', () => this.updateCurrentCaption());
     }
     
+    async fileToDataURL(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = (error) => reject(error);
+            reader.readAsDataURL(file);
+        });
+    }
+
+    async blobUrlToDataURL(blobUrl) {
+        try {
+            const response = await fetch(blobUrl);
+            if (!response.ok) {
+                throw new Error(`Failed to fetch blob: ${response.statusText}`);
+            }
+            const blob = await response.blob();
+            return this.fileToDataURL(blob); // Re-use fileToDataURL for blob
+        } catch (error) {
+            console.error('Error converting blob URL to Data URL:', error);
+            throw error;
+        }
+    }
+    
     async initializeTranscriber() {
         try {
             // Initialize the transcription pipeline
@@ -107,7 +130,13 @@ class AudioCaptioner {
     }
     
     async generateSpeech() {
-        if (this.isGeneratingSpeech || !this.voiceSample || !this.textInput.value.trim()) return;
+        if (this.isGeneratingSpeech || !this.textInput.value.trim()) return;
+        // Check for voiceSample existence is implicitly handled by button disable state,
+        // but an explicit check here is good for robustness.
+        if (!this.voiceSample) {
+            this.showError('No voice sample has been uploaded or selected.');
+            return;
+        }
         
         this.isGeneratingSpeech = true;
         this.generateSpeechBtn.classList.add('generating');
@@ -118,26 +147,35 @@ class AudioCaptioner {
             </svg>
             Generating...
         `;
+        this.generateSpeechBtn.disabled = true; // Disable while generating
         
         try {
             const text = this.textInput.value.trim();
-            
-            // Convert voice sample file to URL if it's a File object
-            let voiceSampleUrl;
+            let voiceSampleInputForApi;
+
             if (this.voiceSample instanceof File) {
-                voiceSampleUrl = URL.createObjectURL(this.voiceSample);
+                this.updateCaptionsDisplay('Preparing voice sample (converting to Data URL)...');
+                voiceSampleInputForApi = await this.fileToDataURL(this.voiceSample);
             } else if (typeof this.voiceSample === 'string') {
-                voiceSampleUrl = this.voiceSample;
-            } else if (this.voiceSample === this.currentAudioFile && this.audioPlayer.src) {
-                voiceSampleUrl = this.audioPlayer.src;
+                if (this.voiceSample.startsWith('blob:')) {
+                    this.updateCaptionsDisplay('Preparing voice sample (converting blob to Data URL)...');
+                    voiceSampleInputForApi = await this.blobUrlToDataURL(this.voiceSample);
+                } else {
+                    voiceSampleInputForApi = this.voiceSample; // Assumed to be a public URL
+                }
             } else {
-                throw new Error('Invalid voice sample format');
+                throw new Error('Voice sample is in an unexpected format.');
+            }
+
+            if (!voiceSampleInputForApi) {
+                 throw new Error('Failed to prepare voice sample for the API.');
             }
             
+            this.updateCaptionsDisplay('Generating speech... This may take a moment.');
             // Generate speech using the voice sample
             const result = await websim.textToSpeech({
                 text: text,
-                voice_sample: voiceSampleUrl
+                voice_sample: voiceSampleInputForApi
             });
             
             // Set the generated audio as the current audio
@@ -167,7 +205,7 @@ class AudioCaptioner {
             
         } catch (error) {
             console.error('Speech generation error:', error);
-            this.showError('Failed to generate speech: ' + error.message);
+            this.showError('Failed to generate speech: ' + (error.message || 'Unknown error'));
         } finally {
             this.isGeneratingSpeech = false;
             this.generateSpeechBtn.classList.remove('generating');
@@ -178,7 +216,7 @@ class AudioCaptioner {
                 </svg>
                 Generate Speech
             `;
-            this.updateGenerateButton();
+            this.updateGenerateButton(); // Re-evaluates disabled state
         }
     }
     
