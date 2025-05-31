@@ -64,7 +64,7 @@ class AudioCaptioner {
         try {
             const response = await fetch(blobUrl);
             if (!response.ok) {
-                throw new Error(`Failed to fetch blob: ${response.statusText}`);
+                throw new Error(`Failed to fetch blob from URL: ${response.statusText}`);
             }
             const blob = await response.blob();
             return this.fileToDataURL(blob); // Re-use fileToDataURL for blob
@@ -131,8 +131,6 @@ class AudioCaptioner {
     
     async generateSpeech() {
         if (this.isGeneratingSpeech || !this.textInput.value.trim()) return;
-        // Check for voiceSample existence is implicitly handled by button disable state,
-        // but an explicit check here is good for robustness.
         if (!this.voiceSample) {
             this.showError('No voice sample has been uploaded or selected.');
             return;
@@ -147,21 +145,29 @@ class AudioCaptioner {
             </svg>
             Generating...
         `;
-        this.generateSpeechBtn.disabled = true; // Disable while generating
+        this.generateSpeechBtn.disabled = true;
         
         try {
             const text = this.textInput.value.trim();
             let voiceSampleInputForApi;
+            let isPublicHttpUrl = false;
 
             if (this.voiceSample instanceof File) {
-                this.updateCaptionsDisplay('Preparing voice sample (converting to Data URL)...');
+                this.updateCaptionsDisplay('Preparing voice sample (File to Data URL)...');
                 voiceSampleInputForApi = await this.fileToDataURL(this.voiceSample);
             } else if (typeof this.voiceSample === 'string') {
                 if (this.voiceSample.startsWith('blob:')) {
-                    this.updateCaptionsDisplay('Preparing voice sample (converting blob to Data URL)...');
+                    this.updateCaptionsDisplay('Preparing voice sample (Blob URL to Data URL)...');
                     voiceSampleInputForApi = await this.blobUrlToDataURL(this.voiceSample);
+                } else if (this.voiceSample.startsWith('data:')) {
+                    this.updateCaptionsDisplay('Using Data URL directly for voice sample...');
+                    voiceSampleInputForApi = this.voiceSample;
+                } else if (this.voiceSample.startsWith('http:') || this.voiceSample.startsWith('https:')) {
+                    this.updateCaptionsDisplay('Using public URL for voice sample...');
+                    voiceSampleInputForApi = this.voiceSample;
+                    isPublicHttpUrl = true;
                 } else {
-                    voiceSampleInputForApi = this.voiceSample; // Assumed to be a public URL
+                     throw new Error('Voice sample is not a File, Blob URL, Data URL, or public HTTP/HTTPS URL.');
                 }
             } else {
                 throw new Error('Voice sample is in an unexpected format.');
@@ -172,28 +178,66 @@ class AudioCaptioner {
             }
             
             this.updateCaptionsDisplay('Generating speech... This may take a moment.');
-            // Generate speech using the voice sample
-            const result = await websim.textToSpeech({
-                text: text,
-                voice_sample: voiceSampleInputForApi
-            });
             
-            // Set the generated audio as the current audio
-            this.audioPlayer.src = result.url;
+            let ttsResult;
+            try {
+                ttsResult = await websim.textToSpeech({
+                    text: text,
+                    voice_sample: voiceSampleInputForApi
+                });
+            } catch (error) {
+                if (isPublicHttpUrl) {
+                    console.warn(`Direct use of public URL ${voiceSampleInputForApi} failed. Attempting CORS proxies. Original error:`, error);
+                    this.updateCaptionsDisplay('Direct voice sample URL failed, trying CORS proxies...');
+                    
+                    const proxies = [
+                        { prefix: 'https://api.allorigins.win/raw?url=', encodeTargetURL: true, name: 'All Origins' },
+                        { prefix: 'https://thingproxy.freeboard.io/fetch/', encodeTargetURL: false, name: 'Thingproxy' },
+                        { prefix: 'https://corsproxy.io/?', encodeTargetURL: true, name: 'CORSProxy.io' },
+                        { prefix: 'https://proxy.cors.sh/', encodeTargetURL: false, name: 'proxy.cors.sh' }
+                    ];
+
+                    let proxiedSuccess = false;
+                    for (const proxy of proxies) {
+                        const targetUrlForProxy = proxy.encodeTargetURL ? encodeURIComponent(voiceSampleInputForApi) : voiceSampleInputForApi;
+                        const proxiedUrl = proxy.prefix + targetUrlForProxy;
+                        
+                        this.updateCaptionsDisplay(`Trying proxy: ${proxy.name}...`);
+                        try {
+                            ttsResult = await websim.textToSpeech({
+                                text: text,
+                                voice_sample: proxiedUrl
+                            });
+                            console.log(`Successfully generated speech using proxy: ${proxy.name} (${proxy.prefix})`);
+                            this.updateCaptionsDisplay(`Speech generated successfully using proxy: ${proxy.name}!`);
+                            proxiedSuccess = true;
+                            break; 
+                        } catch (proxyError) {
+                            console.warn(`Proxy ${proxy.name} (${proxy.prefix}) failed for URL ${voiceSampleInputForApi}:`, proxyError);
+                        }
+                    }
+                    if (!proxiedSuccess) {
+                        // Re-throw the original error if all proxies failed
+                        throw error; 
+                    }
+                } else {
+                    // If it wasn't a public HTTP URL, or if proxies also failed (which shouldn't happen if proxiedSuccess is true), re-throw.
+                    throw error;
+                }
+            }
+            
+            this.audioPlayer.src = ttsResult.url;
             this.playerSection.classList.add('active');
             
-            // Create a virtual file for the generated audio
             this.currentAudioFile = {
-                name: 'generated_speech.wav',
-                type: 'audio/wav'
+                name: 'generated_speech.wav', 
+                type: 'audio/wav' 
             };
             
-            // Clear previous captions
             this.captions = [];
-            this.updateCaptionsDisplay('Speech generated successfully! Click "Generate Captions" to transcribe the generated audio.');
+            this.updateCaptionsDisplay('Speech generated successfully! Click "Generate Captions" to transcribe this audio.');
             this.updateCaptionsHistory();
             
-            // Reset caption button
             this.captionBtn.innerHTML = `
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z"></path>
@@ -202,10 +246,16 @@ class AudioCaptioner {
             `;
             this.captionBtn.classList.remove('active', 'processing');
             this.downloadBtn.style.display = 'none';
-            
+            this.useCaptionedVoiceBtn.style.display = 'flex'; 
         } catch (error) {
-            console.error('Speech generation error:', error);
-            this.showError('Failed to generate speech: ' + (error.message || 'Unknown error'));
+            console.error('Speech generation process error:', error);
+            let displayErrorMessage = 'Failed to generate speech. ';
+            if (error && error.message) {
+                displayErrorMessage += (error.message.toLowerCase().startsWith('error:') ? error.message.substring(6).trim() : error.message);
+            } else {
+                displayErrorMessage += 'An unknown error occurred. Please try again or use a different voice sample.';
+            }
+            this.showError(displayErrorMessage);
         } finally {
             this.isGeneratingSpeech = false;
             this.generateSpeechBtn.classList.remove('generating');
@@ -216,14 +266,13 @@ class AudioCaptioner {
                 </svg>
                 Generate Speech
             `;
-            this.updateGenerateButton(); // Re-evaluates disabled state
+            this.updateGenerateButton();
         }
     }
     
     useCaptionedVoice() {
         if (!this.currentAudioFile) return;
         
-        // Use the current audio player source as the voice sample
         this.voiceSample = this.audioPlayer.src;
         this.voiceStatus.textContent = `Voice sample set from captioned audio: ${this.currentAudioFile.name || 'generated audio'}`;
         this.voiceStatus.classList.add('success');
@@ -238,7 +287,6 @@ class AudioCaptioner {
             return;
         }
         
-        // Clear previous captions display
         this.captionsDisplay.innerHTML = '';
         
         this.isProcessing = true;
@@ -251,7 +299,6 @@ class AudioCaptioner {
             Processing...
         `;
         
-        // Add progress bar
         const progressBar = document.createElement('div');
         progressBar.className = 'progress-bar';
         progressBar.innerHTML = '<div class="progress-fill"></div>';
@@ -260,10 +307,8 @@ class AudioCaptioner {
         try {
             this.updateCaptionsDisplay('Converting audio file...');
             
-            // Convert audio file to the format expected by the model
             let audioBuffer;
             if (this.currentAudioFile.name === 'generated_speech.wav') {
-                // For generated speech, we need to fetch the audio from the URL
                 audioBuffer = await this.convertAudioFromUrl(this.audioPlayer.src);
             } else {
                 audioBuffer = await this.convertAudioFile(this.currentAudioFile);
@@ -271,14 +316,12 @@ class AudioCaptioner {
             
             this.updateCaptionsDisplay('Transcribing audio... This may take a moment.');
             
-            // Transcribe the audio with word-level timestamps
             const result = await this.transcriber(audioBuffer, {
                 return_timestamps: "word",
                 chunk_length_s: 30,
                 stride_length_s: 5,
             });
             
-            // Process the results into timed captions
             this.captions = this.processTranscriptionResult(result);
             
             this.captionBtn.classList.remove('processing');
@@ -293,17 +336,14 @@ class AudioCaptioner {
             this.updateCaptionsDisplay('Captions generated successfully! Play the audio to see synchronized captions.');
             this.updateCaptionsHistory();
             
-            // Show download button and "Use Captioned Voice" button
             this.downloadBtn.style.display = 'flex';
             this.useCaptionedVoiceBtn.style.display = 'flex';
-            
         } catch (error) {
             console.error('Transcription error:', error);
             this.showError('Failed to transcribe audio: ' + error.message);
             this.captionBtn.classList.remove('processing');
         } finally {
             this.isProcessing = false;
-            // Remove progress bar
             const progressBar = this.captionsDisplay.querySelector('.progress-bar');
             if (progressBar) progressBar.remove();
         }
@@ -318,12 +358,10 @@ class AudioCaptioner {
                     const audioContext = new (window.AudioContext || window.webkitAudioContext)();
                     const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
                     
-                    // Convert to mono and resample to 16kHz (required by Whisper)
                     const sampleRate = 16000;
                     const length = Math.floor(audioBuffer.duration * sampleRate);
                     const result = new Float32Array(length);
                     
-                    // Get the first channel (mono)
                     const inputData = audioBuffer.getChannelData(0);
                     const ratio = inputData.length / length;
                     
@@ -350,12 +388,10 @@ class AudioCaptioner {
                 const audioContext = new (window.AudioContext || window.webkitAudioContext)();
                 const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
                 
-                // Convert to mono and resample to 16kHz (required by Whisper)
                 const sampleRate = 16000;
                 const length = Math.floor(audioBuffer.duration * sampleRate);
                 const result = new Float32Array(length);
                 
-                // Get the first channel (mono)
                 const inputData = audioBuffer.getChannelData(0);
                 const ratio = inputData.length / length;
                 
@@ -393,7 +429,6 @@ class AudioCaptioner {
         
         const currentTime = this.audioPlayer.currentTime;
         
-        // Find the index of the last word that should be visible
         let lastWordIndex = -1;
         for (let i = 0; i < this.captions.length; i++) {
             if (currentTime >= this.captions[i].start) {
@@ -404,12 +439,10 @@ class AudioCaptioner {
         }
         
         if (lastWordIndex >= 0) {
-            // Check if we need to add more words
             const currentWordCount = this.captionsDisplay.querySelectorAll('.caption-word').length;
             const shouldShowWords = lastWordIndex + 1;
             
             if (shouldShowWords > currentWordCount) {
-                // Add new words one by one
                 for (let i = currentWordCount; i < shouldShowWords; i++) {
                     this.addWordToDisplay(this.captions[i].text);
                 }
@@ -434,17 +467,25 @@ class AudioCaptioner {
     }
     
     updateCaptionsDisplay(text) {
-        if (text.trim() && !text.includes('Error:') && !text.includes('generated successfully') && !text.includes('Converting') && !text.includes('Transcribing') && !text.includes('Upload complete')) {
-            // For live captions, don't replace - words are added individually
+        const progressBar = this.captionsDisplay.querySelector('.progress-bar');
+        const isStatusUpdate = text.includes('Error:') || text.includes('successfully') || text.includes('Converting') || text.includes('Transcribing') || text.includes('Upload complete') || text.includes('Preparing voice sample') || text.includes('Using public URL') || text.includes('Trying proxy') || text.includes('Generating speech...');
+
+        if (progressBar && !isStatusUpdate) {
+            return;
+        }
+
+        if (text.trim() && !isStatusUpdate && this.captions.length > 0) {
             return;
         } else {
-            // For status messages, replace content
-            this.captionsDisplay.innerHTML = `<p class="placeholder-text">${text || 'Captions will appear here when you start the captioning...'}</p>`;
+            if (text.toLowerCase().includes('error:')) {
+                this.captionsDisplay.innerHTML = `<p class="placeholder-text error-message">${text}</p>`;
+            } else {
+                this.captionsDisplay.innerHTML = `<p class="placeholder-text">${text || 'Captions will appear here when you start the captioning...'}</p>`;
+            }
         }
     }
     
     updateCaptionsHistory() {
-        // Group words into sentences for history display
         const sentences = [];
         let currentSentence = [];
         let sentenceStart = 0;
@@ -455,7 +496,6 @@ class AudioCaptioner {
             }
             currentSentence.push(word.text);
             
-            // End sentence on punctuation or after 15 words
             if (word.text.match(/[.!?]$/) || currentSentence.length >= 15 || index === this.captions.length - 1) {
                 sentences.push({
                     text: currentSentence.join(' '),
@@ -467,14 +507,13 @@ class AudioCaptioner {
         });
         
         this.captionsHistory.innerHTML = sentences
-            .slice(-10) // Show last 10 sentences
+            .slice(-10) 
             .map(sentence => `
                 <div class="caption-item">
                     <strong>${this.formatTime(sentence.start)} - ${this.formatTime(sentence.end)}:</strong> ${sentence.text}
                 </div>
             `).join('');
         
-        // Scroll to bottom
         this.captionsHistory.scrollTop = this.captionsHistory.scrollHeight;
     }
     
@@ -504,10 +543,8 @@ class AudioCaptioner {
     downloadCaptions() {
         if (this.captions.length === 0) return;
         
-        // Convert captions to SRT format
         const srtContent = this.generateSRTContent();
         
-        // Create and download file
         const blob = new Blob([srtContent], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -520,7 +557,6 @@ class AudioCaptioner {
     }
     
     generateSRTContent() {
-        // Group words into sentences for SRT format
         const sentences = [];
         let currentSentence = [];
         let sentenceStart = 0;
@@ -532,14 +568,12 @@ class AudioCaptioner {
             }
             currentSentence.push(word.text);
             
-            // End sentence on punctuation or after 10 words
             if (word.text.match(/[.!?]$/) || currentSentence.length >= 10 || index === this.captions.length - 1) {
-                const startTime = this.formatSRTTime(sentenceStart);
-                const endTime = this.formatSRTTime(word.end);
-                const text = currentSentence.join(' ');
-                
-                sentences.push(`${sentenceIndex}\n${startTime} --> ${endTime}\n${text}\n`);
-                
+                sentences.push({
+                    text: currentSentence.join(' '),
+                    start: sentenceStart,
+                    end: word.end
+                });
                 currentSentence = [];
                 sentenceIndex++;
             }
@@ -558,12 +592,11 @@ class AudioCaptioner {
     }
     
     showError(message) {
-        this.updateCaptionsDisplay(`Error: ${message}`);
-        console.error(message);
+        this.captionsDisplay.innerHTML = `<p class="placeholder-text error-message">Error: ${message}</p>`;
+        console.error("Error displayed to user:", message);
     }
 }
 
-// Initialize the application when the DOM is loaded
 document.addEventListener('DOMContentLoaded', () => {
     new AudioCaptioner();
 });
